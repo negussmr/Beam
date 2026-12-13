@@ -1,0 +1,103 @@
+<!doctype html>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Beam</title>
+<style>
+body{font:16px system-ui;max-width:30rem;margin:2rem auto;padding:0 1rem;color-scheme:light dark}
+button,input,#dl{font:inherit;padding:.8rem;width:100%;box-sizing:border-box;margin:.4rem 0;display:block;text-align:center}
+progress{width:100%}
+</style>
+<h1>Beam</h1>
+<p id="msg">Pick a file. It is checked on your phone, then sent straight to the other phone. Nothing is uploaded to a server.</p>
+<input id="f" type="file">
+<input id="lnk" readonly hidden>
+<button id="share" hidden>Share link</button>
+<progress id="bar" hidden value="0" max="1"></progress>
+<a id="dl" hidden>Save file</a>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js" integrity="sha384-nlUQ8ZqCbvStErob+biJNzSgltf6urV3VGqhfIfzhmg9RXmpeRm76ELw0pYnKlTR" crossorigin="anonymous"></script>
+<script>
+// shortcut: whole file is held in RAM, so capped at 300 MB; stream to disk (File System Access API) to go bigger
+const MAX = 300e6, CHUNK = 16384;
+const RISKY = /\.(exe|msi|bat|cmd|com|scr|pif|vbs|vbe|js|jse|wsf|ps1|jar|apk|dmg|lnk|hta|reg|sh|dll)$/i;
+
+// shortcut: basic checks (file type, program headers, EICAR), not a real antivirus; add a signature scanner (e.g. ClamAV WASM) to upgrade
+async function scan(name, blob) {
+  if (RISKY.test(name)) return 'program or script file type';
+  if (/[\u202d\u202e]/.test(name)) return 'tricky file name';
+  const head = String.fromCharCode(...new Uint8Array(await blob.slice(0, 4).arrayBuffer()));
+  if (head.startsWith('MZ') || head.startsWith('\x7fELF') || head.startsWith('#!')) return 'program hiding as another file';
+  if (blob.size < 1024 && (await blob.text()).includes('EICAR-STANDARD-ANTIVIRUS-TEST-FILE')) return 'EICAR test virus';
+  return ''; // empty = nothing found
+}
+(async () => {
+  console.assert(await scan('a.exe', new Blob(['x'])), 'exe should be flagged');
+  console.assert(await scan('a.txt', new Blob(['MZ..'])), 'disguised exe should be flagged');
+  console.assert(!(await scan('a.txt', new Blob(['hi']))), 'plain text should pass');
+})();
+
+const id = location.hash.slice(1);
+let peer;
+
+if (id) { // receiver: opened a link
+  f.hidden = true;
+  msg.textContent = 'Connecting…';
+  peer = new Peer();
+  peer.on('error', e => msg.textContent = 'Connection problem: ' + e.type + '. Is the sender page still open?');
+  peer.on('open', () => {
+    const c = peer.connect(id, { serialization: 'raw', reliable: true });
+    let meta, parts = [], got = 0, done = false;
+    c.on('open', () => msg.textContent = 'Connected. Waiting for the file…');
+    c.on('close', () => { if (!done) msg.textContent = 'Connection closed before the file finished.'; });
+    c.on('data', async d => {
+      if (done) return;
+      if (!meta) { // first message is {name, size}, validated because the sender is untrusted
+        try { meta = JSON.parse(d); } catch { return c.close(); }
+        if (typeof meta.name !== 'string' || !(meta.size >= 0 && meta.size <= MAX)) {
+          done = true; msg.textContent = 'Refused: bad file info or over 300 MB.'; return c.close();
+        }
+        meta.name = meta.name.replace(/[\\/:*?"<>|]/g, '_').slice(0, 100);
+        bar.hidden = false;
+        msg.textContent = 'Receiving ' + meta.name + '…';
+        if (meta.size > 0) return;
+      } else {
+        if (!(d instanceof ArrayBuffer)) return;
+        parts.push(d); got += d.byteLength; bar.value = got / meta.size;
+        if (got > meta.size) { done = true; msg.textContent = 'Refused: sender sent more than it promised.'; return c.close(); }
+        if (got < meta.size) return;
+      }
+      done = true; c.close();
+      const blob = new Blob(parts), bad = await scan(meta.name, blob);
+      if (bad) return msg.textContent = 'Blocked, not saved: ' + bad + '.';
+      dl.href = URL.createObjectURL(blob); dl.download = meta.name; dl.hidden = false;
+      msg.textContent = 'Done. Basic safety check found nothing.';
+    });
+  });
+} else { // sender: picked a file
+  f.onchange = async () => {
+    const file = f.files[0];
+    if (!file) return;
+    if (file.size > MAX) return msg.textContent = 'Too big (max 300 MB).';
+    const bad = await scan(file.name, file);
+    if (bad) return msg.textContent = 'Blocked: ' + bad + '.';
+    if (peer) peer.destroy();
+    msg.textContent = 'Getting your link…';
+    peer = new Peer();
+    peer.on('error', e => msg.textContent = 'Connection problem: ' + e.type);
+    peer.on('open', pid => {
+      lnk.value = location.href.split('#')[0] + '#' + pid;
+      lnk.hidden = share.hidden = false;
+      msg.textContent = 'Send this link. Keep this page open until they have the file.';
+    });
+    peer.on('connection', c => c.on('open', async () => {
+      msg.textContent = 'Sending…'; bar.hidden = false;
+      c.send(JSON.stringify({ name: file.name, size: file.size }));
+      for (let o = 0; o < file.size; o += CHUNK) {
+        while (c.dataChannel.bufferedAmount > 1e6) await new Promise(r => setTimeout(r, 20));
+        c.send(await file.slice(o, o + CHUNK).arrayBuffer());
+        bar.value = o / file.size;
+      }
+      bar.value = 1; msg.textContent = 'Sent. You can send the same link to someone else too.';
+    }));
+  };
+  share.onclick = () => navigator.share ? navigator.share({ url: lnk.value }) : navigator.clipboard.writeText(lnk.value);
+}
+</script>
