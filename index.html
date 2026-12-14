@@ -2,21 +2,22 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Beam</title>
 <style>
-body{font:16px system-ui;max-width:30rem;margin:2rem auto;padding:0 1rem;color-scheme:light dark}
-button,input,#dl{font:inherit;padding:.8rem;width:100%;box-sizing:border-box;margin:.4rem 0;display:block;text-align:center}
-progress{width:100%}
+[hidden]{display:none!important}
+body{font:18px system-ui;max-width:28rem;margin:0 auto;padding:2rem 1.2rem;text-align:center;color-scheme:light dark}
+.btn,button{display:block;box-sizing:border-box;width:100%;padding:1rem;margin:1rem 0;border:0;border-radius:.8rem;background:#2563eb;color:#fff;font:inherit;font-weight:600;text-decoration:none}
+progress{width:100%;height:.8rem}
+#msg{min-height:3rem}
 </style>
 <h1>Beam</h1>
-<p id="msg">Pick a file. It is checked on your phone, then sent straight to the other phone. Nothing is uploaded to a server.</p>
-<input id="f" type="file">
-<input id="lnk" readonly hidden>
+<p id="msg">Send a file from phone to phone. Nothing is uploaded.</p>
+<label class="btn" id="pick">Choose a file<input id="f" type="file" hidden></label>
 <button id="share" hidden>Share link</button>
 <progress id="bar" hidden value="0" max="1"></progress>
-<a id="dl" hidden>Save file</a>
+<a class="btn" id="dl" hidden>Save file</a>
 <script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js" integrity="sha384-nlUQ8ZqCbvStErob+biJNzSgltf6urV3VGqhfIfzhmg9RXmpeRm76ELw0pYnKlTR" crossorigin="anonymous"></script>
 <script>
 // shortcut: whole file is held in RAM, so capped at 300 MB; stream to disk (File System Access API) to go bigger
-const MAX = 300e6, CHUNK = 16384;
+const MAX = 300e6, CHUNK = 65536, BLOCK = 1e6;
 const RISKY = /\.(exe|msi|bat|cmd|com|scr|pif|vbs|vbe|js|jse|wsf|ps1|jar|apk|dmg|lnk|hta|reg|sh|dll)$/i;
 
 // shortcut: basic checks (file type, program headers, EICAR), not a real antivirus; add a signature scanner (e.g. ClamAV WASM) to upgrade
@@ -38,13 +39,14 @@ const id = location.hash.slice(1);
 let peer;
 
 if (id) { // receiver: opened a link
-  f.hidden = true;
+  pick.hidden = true;
   msg.textContent = 'Connecting…';
   peer = new Peer();
-  peer.on('error', e => msg.textContent = 'Connection problem: ' + e.type + '. Is the sender page still open?');
+  peer.on('error', e => msg.textContent = 'Connection problem (' + e.type + '). Is the sender page still open?');
   peer.on('open', () => {
     const c = peer.connect(id, { serialization: 'raw', reliable: true });
-    let meta, parts = [], got = 0, done = false;
+    let meta, parts = [], got = 0, done = false, t0;
+    const secs = () => (Date.now() - t0) / 1000 || 0.001;
     c.on('open', () => msg.textContent = 'Connected. Waiting for the file…');
     c.on('close', () => { if (!done) msg.textContent = 'Connection closed before the file finished.'; });
     c.on('data', async d => {
@@ -55,20 +57,21 @@ if (id) { // receiver: opened a link
           done = true; msg.textContent = 'Refused: bad file info or over 300 MB.'; return c.close();
         }
         meta.name = meta.name.replace(/[\\/:*?"<>|]/g, '_').slice(0, 100);
-        bar.hidden = false;
-        msg.textContent = 'Receiving ' + meta.name + '…';
+        t0 = Date.now(); bar.hidden = false;
         if (meta.size > 0) return;
       } else {
         if (!(d instanceof ArrayBuffer)) return;
-        parts.push(d); got += d.byteLength; bar.value = got / meta.size;
+        parts.push(d); got += d.byteLength;
         if (got > meta.size) { done = true; msg.textContent = 'Refused: sender sent more than it promised.'; return c.close(); }
+        bar.value = got / meta.size;
+        msg.textContent = 'Receiving… ' + Math.round(100 * got / meta.size) + '%  (' + (got / 1e6 / secs()).toFixed(1) + ' MB/s)';
         if (got < meta.size) return;
       }
       done = true; c.close();
       const blob = new Blob(parts), bad = await scan(meta.name, blob);
       if (bad) return msg.textContent = 'Blocked, not saved: ' + bad + '.';
       dl.href = URL.createObjectURL(blob); dl.download = meta.name; dl.hidden = false;
-      msg.textContent = 'Done. Basic safety check found nothing.';
+      msg.textContent = 'Done in ' + secs().toFixed(1) + ' s. Safety check found nothing.';
     });
   });
 } else { // sender: picked a file
@@ -81,23 +84,33 @@ if (id) { // receiver: opened a link
     if (peer) peer.destroy();
     msg.textContent = 'Getting your link…';
     peer = new Peer();
-    peer.on('error', e => msg.textContent = 'Connection problem: ' + e.type);
+    peer.on('error', e => msg.textContent = 'Connection problem (' + e.type + ').');
     peer.on('open', pid => {
-      lnk.value = location.href.split('#')[0] + '#' + pid;
-      lnk.hidden = share.hidden = false;
-      msg.textContent = 'Send this link. Keep this page open until they have the file.';
+      share.dataset.url = location.href.split('#')[0] + '#' + pid;
+      share.hidden = false;
+      msg.textContent = 'Ready. Send the link and keep this page open.';
     });
     peer.on('connection', c => c.on('open', async () => {
+      const dc = c.dataChannel;
+      dc.bufferedAmountLowThreshold = 1e6;
       msg.textContent = 'Sending…'; bar.hidden = false;
       c.send(JSON.stringify({ name: file.name, size: file.size }));
-      for (let o = 0; o < file.size; o += CHUNK) {
-        while (c.dataChannel.bufferedAmount > 1e6) await new Promise(r => setTimeout(r, 20));
-        c.send(await file.slice(o, o + CHUNK).arrayBuffer());
-        bar.value = o / file.size;
+      for (let o = 0; o < file.size; o += BLOCK) {
+        const buf = await file.slice(o, o + BLOCK).arrayBuffer(); // read 1 MB at a time, send it as 64 KB pieces
+        for (let i = 0; i < buf.byteLength; i += CHUNK) {
+          if (dc.bufferedAmount > 4e6) await new Promise(r => dc.onbufferedamountlow = r);
+          c.send(new Uint8Array(buf, i, Math.min(CHUNK, buf.byteLength - i)));
+        }
+        bar.value = (o + buf.byteLength) / file.size;
       }
-      bar.value = 1; msg.textContent = 'Sent. You can send the same link to someone else too.';
+      msg.textContent = 'Sent. You can send the same link to someone else too.';
     }));
   };
-  share.onclick = () => navigator.share ? navigator.share({ url: lnk.value }) : navigator.clipboard.writeText(lnk.value);
+  share.onclick = async () => {
+    if (navigator.share) return navigator.share({ url: share.dataset.url });
+    await navigator.clipboard.writeText(share.dataset.url);
+    share.textContent = 'Link copied';
+  };
 }
-</script>
+        </script>
+        
